@@ -1,0 +1,13 @@
+{
+  "name": "api-gateway",
+  "version": "1.0.0",
+  "description": "ChainSight API Gateway — JWT auth, rate limiting, service routing",
+  "main": "index.js",
+  "scripts": { "start": "node index.js", "dev": "nodemon index.js" },
+  "dependencies": {
+    "cors": "^2.8.5", "dotenv": "^16.4.5", "express": "^4.19.2",
+    "helmet": "^7.1.0", "http-proxy-middleware": "^3.0.2",
+    "morgan": "^1.10.0", "uuid": "^10.0.0", "winston": "^3.13.0"
+  },
+  "devDependencies": { "nodemon": "^3.1.4" }
+}

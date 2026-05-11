@@ -1,0 +1,18 @@
+{
+  "name": "logistics-service",
+  "version": "1.0.0",
+  "description": "ChainSight Logistics Microservice — DynamoDB + SNS cold chain alerts",
+  "main": "src/index.js",
+  "scripts": { "start": "node src/index.js", "dev": "nodemon src/index.js", "test": "jest" },
+  "dependencies": {
+    "@aws-sdk/client-dynamodb": "^3.600.0",
+    "@aws-sdk/client-sns":      "^3.600.0",
+    "@aws-sdk/client-sqs":      "^3.600.0",
+    "@aws-sdk/lib-dynamodb":    "^3.600.0",
+    "cors": "^2.8.5", "dotenv": "^16.4.5",
+    "express": "^4.19.2", "express-validator": "^7.1.0",
+    "helmet": "^7.1.0", "morgan": "^1.10.0",
+    "uuid": "^10.0.0", "winston": "^3.13.0"
+  },
+  "devDependencies": { "jest": "^29.7.0", "nodemon": "^3.1.4" }
+}

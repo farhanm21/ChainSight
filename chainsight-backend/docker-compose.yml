@@ -1,0 +1,178 @@
+version: '3.9'
+
+services:
+
+  # ── PostgreSQL for Inventory + Procurement ──────────────────
+  postgres:
+    image: postgres:15-alpine
+    container_name: chainsight-postgres
+    environment:
+      POSTGRES_USER: chainsight
+      POSTGRES_PASSWORD: chainsight_dev
+      POSTGRES_DB: chainsight
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./infra/sql/init.sql:/docker-entrypoint-initdb.d/init.sql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U chainsight"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  # ── DynamoDB Local for Orders + Logistics ───────────────────
+  dynamodb-local:
+    image: amazon/dynamodb-local:latest
+    container_name: chainsight-dynamodb
+    ports:
+      - "8000:8000"
+    command: -jar DynamoDBLocal.jar -sharedDb -inMemory
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:8000/shell || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  # ── LocalStack for SQS + SNS (local AWS emulation) ─────────
+  localstack:
+    image: localstack/localstack:latest
+    container_name: chainsight-localstack
+    environment:
+      SERVICES: sqs,sns
+      DEFAULT_REGION: ap-southeast-1
+      DOCKER_HOST: unix:///var/run/docker.sock
+    ports:
+      - "4566:4566"
+    volumes:
+      - localstack_data:/var/lib/localstack
+      - ./infra/localstack/setup.sh:/etc/localstack/init/ready.d/setup.sh
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:4566/_localstack/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  # ── Inventory Service ────────────────────────────────────────
+  inventory-service:
+    build: ./services/inventory-service
+    container_name: chainsight-inventory
+    ports:
+      - "3001:3001"
+    environment:
+      NODE_ENV: development
+      PORT: 3001
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_USER: chainsight
+      DB_PASSWORD: chainsight_dev
+      DB_NAME: chainsight
+      AWS_ENDPOINT: http://localstack:4566
+      AWS_REGION: ap-southeast-1
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+      SQS_INVENTORY_QUEUE: http://localstack:4566/000000000000/chainsight-inventory
+      SNS_ALERTS_TOPIC: arn:aws:sns:ap-southeast-1:000000000000:chainsight-alerts
+    depends_on:
+      postgres:
+        condition: service_healthy
+      localstack:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # ── Orders Service ───────────────────────────────────────────
+  orders-service:
+    build: ./services/orders-service
+    container_name: chainsight-orders
+    ports:
+      - "3002:3002"
+    environment:
+      NODE_ENV: development
+      PORT: 3002
+      DYNAMODB_ENDPOINT: http://dynamodb-local:8000
+      AWS_ENDPOINT: http://localstack:4566
+      AWS_REGION: ap-southeast-1
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+      SQS_ORDERS_QUEUE: http://localstack:4566/000000000000/chainsight-orders
+      SQS_INVENTORY_QUEUE: http://localstack:4566/000000000000/chainsight-inventory
+      INVENTORY_SERVICE_URL: http://inventory-service:3001
+    depends_on:
+      dynamodb-local:
+        condition: service_healthy
+      localstack:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # ── Procurement Service ──────────────────────────────────────
+  procurement-service:
+    build: ./services/procurement-service
+    container_name: chainsight-procurement
+    ports:
+      - "3003:3003"
+    environment:
+      NODE_ENV: development
+      PORT: 3003
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_USER: chainsight
+      DB_PASSWORD: chainsight_dev
+      DB_NAME: chainsight
+      AWS_ENDPOINT: http://localstack:4566
+      AWS_REGION: ap-southeast-1
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+      SQS_ORDERS_QUEUE: http://localstack:4566/000000000000/chainsight-orders
+    depends_on:
+      postgres:
+        condition: service_healthy
+      localstack:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # ── Logistics Service ────────────────────────────────────────
+  logistics-service:
+    build: ./services/logistics-service
+    container_name: chainsight-logistics
+    ports:
+      - "3004:3004"
+    environment:
+      NODE_ENV: development
+      PORT: 3004
+      DYNAMODB_ENDPOINT: http://dynamodb-local:8000
+      AWS_ENDPOINT: http://localstack:4566
+      AWS_REGION: ap-southeast-1
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+      SNS_ALERTS_TOPIC: arn:aws:sns:ap-southeast-1:000000000000:chainsight-alerts
+      COLD_CHAIN_THRESHOLD_C: -18
+    depends_on:
+      dynamodb-local:
+        condition: service_healthy
+      localstack:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # ── Notifications Service ────────────────────────────────────
+  notifications-service:
+    build: ./services/notifications-service
+    container_name: chainsight-notifications
+    ports:
+      - "3005:3005"
+    environment:
+      NODE_ENV: development
+      PORT: 3005
+      AWS_ENDPOINT: http://localstack:4566
+      AWS_REGION: ap-southeast-1
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+      SNS_ALERTS_TOPIC: arn:aws:sns:ap-southeast-1:000000000000:chainsight-alerts
+      SQS_NOTIFICATIONS_QUEUE: http://localstack:4566/000000000000/chainsight-notifications
+    depends_on:
+      localstack:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
+  localstack_data:

@@ -1,0 +1,353 @@
+---
+# ── Namespace ────────────────────────────────────────────────
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: chainsight
+  labels:
+    name: chainsight
+
+---
+# ── ServiceAccount (for IRSA — IAM Roles for Service Accounts) ──
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: chainsight-sa
+  namespace: chainsight
+  annotations:
+    eks.amazonaws.com/role-arn: arn:aws:iam::<ACCOUNT_ID>:role/chainsight-eks-role
+
+---
+# ── ConfigMap — non-secret env vars ──────────────────────────
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: chainsight-config
+  namespace: chainsight
+data:
+  AWS_REGION:               "ap-southeast-1"
+  SQS_ORDERS_QUEUE:         "https://sqs.ap-southeast-1.amazonaws.com/<ACCOUNT_ID>/chainsight-orders"
+  SQS_INVENTORY_QUEUE:      "https://sqs.ap-southeast-1.amazonaws.com/<ACCOUNT_ID>/chainsight-inventory"
+  SQS_PROCUREMENT_QUEUE:    "https://sqs.ap-southeast-1.amazonaws.com/<ACCOUNT_ID>/chainsight-procurement"
+  SQS_NOTIFICATIONS_QUEUE:  "https://sqs.ap-southeast-1.amazonaws.com/<ACCOUNT_ID>/chainsight-notifications"
+  SNS_ALERTS_TOPIC:         "arn:aws:sns:ap-southeast-1:<ACCOUNT_ID>:chainsight-alerts"
+  INVENTORY_SERVICE_URL:    "http://inventory-service:3001"
+  ORDERS_SERVICE_URL:       "http://orders-service:3002"
+  PROCUREMENT_SERVICE_URL:  "http://procurement-service:3003"
+  LOGISTICS_SERVICE_URL:    "http://logistics-service:3004"
+  NOTIFICATIONS_SERVICE_URL:"http://notifications-service:3005"
+
+---
+# ── Orders Service ───────────────────────────────────────────
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: orders-service
+  namespace: chainsight
+  labels: { app: orders-service, tier: backend }
+spec:
+  replicas: 2
+  selector:
+    matchLabels: { app: orders-service }
+  template:
+    metadata:
+      labels: { app: orders-service }
+    spec:
+      serviceAccountName: chainsight-sa
+      containers:
+        - name: orders-service
+          image: <ECR_ACCOUNT_ID>.dkr.ecr.ap-southeast-1.amazonaws.com/chainsight/orders-service:latest
+          imagePullPolicy: Always
+          ports: [{ containerPort: 3002 }]
+          envFrom:
+            - configMapRef: { name: chainsight-config }
+          env:
+            - name: NODE_ENV
+              value: production
+            - name: PORT
+              value: "3002"
+            - name: DYNAMODB_ORDERS_TABLE
+              value: chainsight-orders
+          livenessProbe:
+            httpGet: { path: /health, port: 3002 }
+            initialDelaySeconds: 30
+            periodSeconds: 10
+          readinessProbe:
+            httpGet: { path: /health, port: 3002 }
+            initialDelaySeconds: 10
+            periodSeconds: 5
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }
+            limits:   { cpu: 500m, memory: 512Mi }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: orders-service
+  namespace: chainsight
+spec:
+  selector: { app: orders-service }
+  ports: [{ port: 3002, targetPort: 3002 }]
+  type: ClusterIP
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: orders-service-hpa
+  namespace: chainsight
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: orders-service
+  minReplicas: 2
+  maxReplicas: 10
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target: { type: Utilization, averageUtilization: 60 }
+
+---
+# ── Procurement Service ──────────────────────────────────────
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: procurement-service
+  namespace: chainsight
+  labels: { app: procurement-service, tier: backend }
+spec:
+  replicas: 2
+  selector:
+    matchLabels: { app: procurement-service }
+  template:
+    metadata:
+      labels: { app: procurement-service }
+    spec:
+      serviceAccountName: chainsight-sa
+      containers:
+        - name: procurement-service
+          image: <ECR_ACCOUNT_ID>.dkr.ecr.ap-southeast-1.amazonaws.com/chainsight/procurement-service:latest
+          imagePullPolicy: Always
+          ports: [{ containerPort: 3003 }]
+          envFrom:
+            - configMapRef: { name: chainsight-config }
+          env:
+            - name: NODE_ENV
+              value: production
+            - name: PORT
+              value: "3003"
+            - name: DB_HOST
+              valueFrom:
+                secretKeyRef: { name: chainsight-db-secret, key: host }
+            - name: DB_USER
+              valueFrom:
+                secretKeyRef: { name: chainsight-db-secret, key: username }
+            - name: DB_PASSWORD
+              valueFrom:
+                secretKeyRef: { name: chainsight-db-secret, key: password }
+            - name: DB_NAME
+              value: chainsight
+          livenessProbe:
+            httpGet: { path: /health, port: 3003 }
+            initialDelaySeconds: 30
+            periodSeconds: 10
+          readinessProbe:
+            httpGet: { path: /health, port: 3003 }
+            initialDelaySeconds: 10
+            periodSeconds: 5
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }
+            limits:   { cpu: 500m, memory: 512Mi }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: procurement-service
+  namespace: chainsight
+spec:
+  selector: { app: procurement-service }
+  ports: [{ port: 3003, targetPort: 3003 }]
+  type: ClusterIP
+
+---
+# ── Logistics Service ────────────────────────────────────────
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: logistics-service
+  namespace: chainsight
+  labels: { app: logistics-service, tier: backend }
+spec:
+  replicas: 2
+  selector:
+    matchLabels: { app: logistics-service }
+  template:
+    metadata:
+      labels: { app: logistics-service }
+    spec:
+      serviceAccountName: chainsight-sa
+      containers:
+        - name: logistics-service
+          image: <ECR_ACCOUNT_ID>.dkr.ecr.ap-southeast-1.amazonaws.com/chainsight/logistics-service:latest
+          imagePullPolicy: Always
+          ports: [{ containerPort: 3004 }]
+          envFrom:
+            - configMapRef: { name: chainsight-config }
+          env:
+            - name: NODE_ENV
+              value: production
+            - name: PORT
+              value: "3004"
+            - name: DYNAMODB_SHIPMENTS_TABLE
+              value: chainsight-shipments
+            - name: DYNAMODB_TELEMETRY_TABLE
+              value: chainsight-telemetry
+            - name: COLD_CHAIN_THRESHOLD_C
+              value: "-18"
+          livenessProbe:
+            httpGet: { path: /health, port: 3004 }
+            initialDelaySeconds: 30
+            periodSeconds: 10
+          readinessProbe:
+            httpGet: { path: /health, port: 3004 }
+            initialDelaySeconds: 10
+            periodSeconds: 5
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }
+            limits:   { cpu: 500m, memory: 512Mi }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: logistics-service
+  namespace: chainsight
+spec:
+  selector: { app: logistics-service }
+  ports: [{ port: 3004, targetPort: 3004 }]
+  type: ClusterIP
+
+---
+# ── Notifications Service ────────────────────────────────────
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: notifications-service
+  namespace: chainsight
+  labels: { app: notifications-service, tier: backend }
+spec:
+  replicas: 2
+  selector:
+    matchLabels: { app: notifications-service }
+  template:
+    metadata:
+      labels: { app: notifications-service }
+    spec:
+      serviceAccountName: chainsight-sa
+      containers:
+        - name: notifications-service
+          image: <ECR_ACCOUNT_ID>.dkr.ecr.ap-southeast-1.amazonaws.com/chainsight/notifications-service:latest
+          imagePullPolicy: Always
+          ports: [{ containerPort: 3005 }]
+          envFrom:
+            - configMapRef: { name: chainsight-config }
+          env:
+            - name: NODE_ENV
+              value: production
+            - name: PORT
+              value: "3005"
+          livenessProbe:
+            httpGet: { path: /health, port: 3005 }
+            initialDelaySeconds: 20
+            periodSeconds: 10
+          readinessProbe:
+            httpGet: { path: /health, port: 3005 }
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          resources:
+            requests: { cpu: 50m, memory: 64Mi }
+            limits:   { cpu: 200m, memory: 256Mi }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: notifications-service
+  namespace: chainsight
+spec:
+  selector: { app: notifications-service }
+  ports: [{ port: 3005, targetPort: 3005 }]
+  type: ClusterIP
+
+---
+# ── API Gateway ──────────────────────────────────────────────
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api-gateway
+  namespace: chainsight
+  labels: { app: api-gateway, tier: gateway }
+spec:
+  replicas: 2
+  selector:
+    matchLabels: { app: api-gateway }
+  template:
+    metadata:
+      labels: { app: api-gateway }
+    spec:
+      serviceAccountName: chainsight-sa
+      containers:
+        - name: api-gateway
+          image: <ECR_ACCOUNT_ID>.dkr.ecr.ap-southeast-1.amazonaws.com/chainsight/api-gateway:latest
+          imagePullPolicy: Always
+          ports: [{ containerPort: 8080 }]
+          envFrom:
+            - configMapRef: { name: chainsight-config }
+          env:
+            - name: NODE_ENV
+              value: production
+            - name: PORT
+              value: "8080"
+            - name: COGNITO_USER_POOL_ID
+              valueFrom:
+                secretKeyRef: { name: chainsight-cognito-secret, key: userPoolId }
+            - name: ALLOWED_ORIGINS
+              value: "https://chainsight.yourdomain.com"
+          livenessProbe:
+            httpGet: { path: /health, port: 8080 }
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          readinessProbe:
+            httpGet: { path: /health, port: 8080 }
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }
+            limits:   { cpu: 500m, memory: 512Mi }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: api-gateway
+  namespace: chainsight
+spec:
+  selector: { app: api-gateway }
+  ports: [{ port: 80, targetPort: 8080 }]
+  type: LoadBalancer   # AWS ALB via AWS Load Balancer Controller
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: api-gateway-hpa
+  namespace: chainsight
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: api-gateway
+  minReplicas: 2
+  maxReplicas: 8
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target: { type: Utilization, averageUtilization: 60 }

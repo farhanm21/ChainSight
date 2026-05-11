@@ -1,0 +1,149 @@
+name: ChainSight CI/CD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  AWS_REGION:      ap-southeast-1
+  ECR_REGISTRY:    ${{ secrets.AWS_ACCOUNT_ID }}.dkr.ecr.ap-southeast-1.amazonaws.com
+  EKS_CLUSTER:     chainsight-eks
+
+jobs:
+  # ── Detect which services changed ──────────────────────────
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      inventory:     ${{ steps.filter.outputs.inventory }}
+      orders:        ${{ steps.filter.outputs.orders }}
+      procurement:   ${{ steps.filter.outputs.procurement }}
+      logistics:     ${{ steps.filter.outputs.logistics }}
+      notifications: ${{ steps.filter.outputs.notifications }}
+      gateway:       ${{ steps.filter.outputs.gateway }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          filters: |
+            inventory:     ['services/inventory-service/**']
+            orders:        ['services/orders-service/**']
+            procurement:   ['services/procurement-service/**']
+            logistics:     ['services/logistics-service/**']
+            notifications: ['services/notifications-service/**']
+            gateway:       ['gateway/**']
+
+  # ── Test each service ───────────────────────────────────────
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        service: [inventory-service, orders-service, procurement-service, logistics-service, notifications-service]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: '20', cache: 'npm', cache-dependency-path: services/${{ matrix.service }}/package-lock.json }
+      - run: npm ci
+        working-directory: services/${{ matrix.service }}
+      - run: npm test -- --passWithNoTests
+        working-directory: services/${{ matrix.service }}
+
+  # ── Build & push to ECR ─────────────────────────────────────
+  build-and-push:
+    needs: [changes, test]
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - service: inventory-service
+            changed: ${{ needs.changes.outputs.inventory }}
+            path: services/inventory-service
+          - service: orders-service
+            changed: ${{ needs.changes.outputs.orders }}
+            path: services/orders-service
+          - service: procurement-service
+            changed: ${{ needs.changes.outputs.procurement }}
+            path: services/procurement-service
+          - service: logistics-service
+            changed: ${{ needs.changes.outputs.logistics }}
+            path: services/logistics-service
+          - service: notifications-service
+            changed: ${{ needs.changes.outputs.notifications }}
+            path: services/notifications-service
+          - service: api-gateway
+            changed: ${{ needs.changes.outputs.gateway }}
+            path: gateway
+    steps:
+      - uses: actions/checkout@v4
+        if: matrix.changed == 'true'
+
+      - name: Configure AWS credentials
+        if: matrix.changed == 'true'
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id:     ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region:            ${{ env.AWS_REGION }}
+
+      - name: Login to ECR
+        if: matrix.changed == 'true'
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build, tag, push
+        if: matrix.changed == 'true'
+        env:
+          IMAGE_TAG: ${{ github.sha }}
+          SERVICE:   ${{ matrix.service }}
+        run: |
+          IMAGE_URI=$ECR_REGISTRY/chainsight/$SERVICE
+          docker build -t $IMAGE_URI:$IMAGE_TAG -t $IMAGE_URI:latest ${{ matrix.path }}
+          docker push $IMAGE_URI:$IMAGE_TAG
+          docker push $IMAGE_URI:latest
+          echo "IMAGE_URI=$IMAGE_URI:$IMAGE_TAG" >> $GITHUB_ENV
+
+  # ── Deploy to EKS ───────────────────────────────────────────
+  deploy:
+    needs: build-and-push
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id:     ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region:            ${{ env.AWS_REGION }}
+
+      - name: Update kubeconfig
+        run: aws eks update-kubeconfig --name $EKS_CLUSTER --region $AWS_REGION
+
+      - name: Deploy all services
+        run: |
+          # Replace ECR account placeholder in manifests
+          sed -i "s/<ECR_ACCOUNT_ID>/${{ secrets.AWS_ACCOUNT_ID }}/g" k8s/*.yaml
+          sed -i "s/<ACCOUNT_ID>/${{ secrets.AWS_ACCOUNT_ID }}/g" k8s/*.yaml
+          kubectl apply -f k8s/all-services.yaml
+          kubectl apply -f k8s/inventory-service.yaml
+
+      - name: Rolling restart changed services
+        run: |
+          for svc in inventory-service orders-service procurement-service logistics-service notifications-service api-gateway; do
+            kubectl rollout restart deployment/$svc -n chainsight || true
+          done
+
+      - name: Wait for rollouts
+        run: |
+          for svc in inventory-service orders-service procurement-service logistics-service notifications-service api-gateway; do
+            kubectl rollout status deployment/$svc -n chainsight --timeout=300s || true
+          done
+
+      - name: Verify health
+        run: |
+          kubectl get pods -n chainsight
+          kubectl get services -n chainsight
